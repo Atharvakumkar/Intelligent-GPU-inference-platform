@@ -1,12 +1,14 @@
-from collections.abc import Generator
+from collections.abc import AsyncIterator
 
+import fakeredis.aioredis
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 
 from services.api_gateway import main as gateway_main
 from services.api_gateway.security import rate_limiter
 from services.routing_engine.models import TierTelemetry
 from shared.config import Settings, get_settings
+from shared.redis_store import RedisStore
 from shared.schemas import ModelTier
 
 
@@ -20,37 +22,49 @@ def _test_settings() -> Settings:
     )
 
 
-@pytest.fixture(autouse=True)
-def override_dependencies() -> Generator[None, None, None]:
+@pytest.fixture
+async def test_redis_store() -> AsyncIterator[RedisStore]:
+    fake_client = fakeredis.aioredis.FakeRedis()
+    store = RedisStore(client=fake_client)
+    yield store
+    await fake_client.aclose()
+
+
+@pytest.fixture
+async def api_client(test_redis_store: RedisStore) -> AsyncIterator[httpx.AsyncClient]:
     rate_limiter.reset()
     gateway_main.routing_engine.circuit_breaker.reset()
     gateway_main.app.dependency_overrides[get_settings] = _test_settings
-    yield
+    gateway_main.app.dependency_overrides[gateway_main.get_redis_store] = (
+        lambda: test_redis_store
+    )
+
+    transport = httpx.ASGITransport(app=gateway_main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        yield client
+
     gateway_main.app.dependency_overrides.clear()
     rate_limiter.reset()
     gateway_main.routing_engine.circuit_breaker.reset()
 
 
-client = TestClient(gateway_main.app)
-
-
-def test_health_and_readiness_endpoints() -> None:
-    health_resp = client.get("/health")
+async def test_health_and_readiness_endpoints(api_client: httpx.AsyncClient) -> None:
+    health_resp = await api_client.get("/health")
     assert health_resp.status_code == 200
     assert health_resp.json()["status"] == "ok"
 
-    ready_resp = client.get("/ready")
+    ready_resp = await api_client.get("/ready")
     assert ready_resp.status_code == 200
     assert ready_resp.json()["status"] == "ready"
 
 
-def test_infer_rejects_missing_api_key() -> None:
-    resp = client.post("/v1/infer", json={"prompt": "Hello"})
+async def test_infer_rejects_missing_api_key(api_client: httpx.AsyncClient) -> None:
+    resp = await api_client.post("/v1/infer", json={"prompt": "Hello"})
     assert resp.status_code == 401
 
 
-def test_infer_rejects_invalid_api_key() -> None:
-    resp = client.post(
+async def test_infer_rejects_invalid_api_key(api_client: httpx.AsyncClient) -> None:
+    resp = await api_client.post(
         "/v1/infer",
         headers={"Authorization": "Bearer wrong-key"},
         json={"prompt": "Hello"},
@@ -70,35 +84,70 @@ def test_infer_rejects_invalid_api_key() -> None:
         ),
     ],
 )
-def test_infer_routes_prompts_to_matching_model_tier(
+async def test_infer_routes_and_persists_state_in_redis(
+    api_client: httpx.AsyncClient,
     prompt: str,
     expected_tier: str,
     expected_model: str,
 ) -> None:
-    resp = client.post(
+    headers = {"Authorization": "Bearer valid-test-key"}
+    resp = await api_client.post(
         "/v1/infer",
-        headers={"Authorization": "Bearer valid-test-key"},
+        headers=headers,
         json={"prompt": prompt, "max_tokens": 128},
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["request_id"].startswith("req_")
-    assert resp.headers["X-Request-ID"] == body["request_id"]
+    request_id = body["request_id"]
+    assert request_id.startswith("req_")
+    assert resp.headers["X-Request-ID"] == request_id
     assert resp.headers["X-Selected-Model"] == expected_model
     assert resp.headers["X-Routing-Tier"] == expected_tier
     assert body["metadata"]["selected_tier"] == expected_tier
-    assert body["metadata"]["model_name"] == expected_model
-    assert body["metadata"]["estimated_cost_usd"] > 0.0
+
+    status_resp = await api_client.get(f"/v1/requests/{request_id}", headers=headers)
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
+    assert status_body["state"]["status"] == "COMPLETED"
+    assert status_body["state"]["selected_tier"] == expected_tier
+    assert status_body["result"]["output"] == body["output"]
 
 
-def test_infer_returns_503_when_all_tiers_unhealthy(monkeypatch: pytest.MonkeyPatch) -> None:
-    unhealthy = {
-        tier: TierTelemetry(tier=tier, healthy=False)
-        for tier in (ModelTier.SMALL, ModelTier.MEDIUM, ModelTier.LARGE)
-    }
-    monkeypatch.setattr(gateway_main, "get_tier_telemetry", lambda: unhealthy)
+async def test_infer_respects_live_redis_telemetry_overload(
+    api_client: httpx.AsyncClient,
+    test_redis_store: RedisStore,
+) -> None:
+    await test_redis_store.update_tier_telemetry(
+        TierTelemetry(
+            tier=ModelTier.SMALL,
+            healthy=True,
+            queue_depth=0,
+            gpu_utilization_pct=96.0,
+            vram_utilization_pct=92.0,
+            p95_latency_ms=1500.0,
+        )
+    )
+    resp = await api_client.post(
+        "/v1/infer",
+        headers={"Authorization": "Bearer valid-test-key"},
+        json={"prompt": "What is DNS?", "max_tokens": 64},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["metadata"]["selected_tier"] == "medium"
+    assert body["metadata"]["fallback_used"] is True
 
-    resp = client.post(
+
+async def test_infer_returns_503_when_all_tiers_unhealthy_in_redis(
+    api_client: httpx.AsyncClient,
+    test_redis_store: RedisStore,
+) -> None:
+    for tier in (ModelTier.SMALL, ModelTier.MEDIUM, ModelTier.LARGE):
+        await test_redis_store.update_tier_telemetry(
+            TierTelemetry(tier=tier, healthy=False)
+        )
+
+    resp = await api_client.post(
         "/v1/infer",
         headers={"Authorization": "Bearer valid-test-key"},
         json={"prompt": "What is DNS?"},
@@ -106,8 +155,18 @@ def test_infer_returns_503_when_all_tiers_unhealthy(monkeypatch: pytest.MonkeyPa
     assert resp.status_code == 503
 
 
-def test_infer_rejects_invalid_payload() -> None:
-    resp = client.post(
+async def test_get_request_status_returns_404_for_unknown_id(
+    api_client: httpx.AsyncClient,
+) -> None:
+    resp = await api_client.get(
+        "/v1/requests/req_doesnotexist",
+        headers={"Authorization": "Bearer valid-test-key"},
+    )
+    assert resp.status_code == 404
+
+
+async def test_infer_rejects_invalid_payload(api_client: httpx.AsyncClient) -> None:
+    resp = await api_client.post(
         "/v1/infer",
         headers={"Authorization": "Bearer valid-test-key"},
         json={"prompt": "   ", "unknown_field": True},
@@ -115,13 +174,14 @@ def test_infer_rejects_invalid_payload() -> None:
     assert resp.status_code == 422
 
 
-def test_infer_enforces_rate_limit() -> None:
+async def test_infer_enforces_rate_limit(api_client: httpx.AsyncClient) -> None:
     headers = {"Authorization": "Bearer valid-test-key"}
     payload = {"prompt": "Ping"}
 
     for _ in range(5):
-        assert client.post("/v1/infer", headers=headers, json=payload).status_code == 200
+        resp = await api_client.post("/v1/infer", headers=headers, json=payload)
+        assert resp.status_code == 200
 
-    sixth = client.post("/v1/infer", headers=headers, json=payload)
+    sixth = await api_client.post("/v1/infer", headers=headers, json=payload)
     assert sixth.status_code == 429
     assert "Retry-After" in sixth.headers

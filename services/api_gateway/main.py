@@ -2,16 +2,21 @@ import asyncio
 import logging
 import time
 import uuid
-from typing import Annotated
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
 from services.api_gateway.security import verify_api_key_and_rate_limit
 from services.classifier.classifier import RequestClassifier
 from services.routing_engine.engine import IntelligentRoutingEngine, NoAvailableModelError
-from services.routing_engine.models import RoutingDecision, TierTelemetry
+from services.routing_engine.models import RoutingDecision
 from shared.config import Settings, get_settings
 from shared.logging import configure_logging
+from shared.redis_store import RedisStore, RequestStatus
 from shared.schemas import (
     HealthResponse,
     InferenceRequest,
@@ -24,43 +29,44 @@ settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger("api_gateway")
 
-app = FastAPI(
-    title="Intelligent Multi-Model GPU Inference Platform",
-    version="0.2.0",
-    description="Unified API Gateway for complexity-aware multi-model GPU inference routing.",
-)
-
 routing_engine = IntelligentRoutingEngine()
 
 
-def get_tier_telemetry() -> dict[ModelTier, TierTelemetry]:
-    """Return current tier telemetry (backed by Redis + DCGM in Phases 6 & 13)."""
-    return {
-        ModelTier.SMALL: TierTelemetry(
-            tier=ModelTier.SMALL,
-            healthy=True,
-            queue_depth=0,
-            gpu_utilization_pct=15.0,
-            vram_utilization_pct=30.0,
-            p95_latency_ms=150.0,
-        ),
-        ModelTier.MEDIUM: TierTelemetry(
-            tier=ModelTier.MEDIUM,
-            healthy=True,
-            queue_depth=0,
-            gpu_utilization_pct=20.0,
-            vram_utilization_pct=35.0,
-            p95_latency_ms=400.0,
-        ),
-        ModelTier.LARGE: TierTelemetry(
-            tier=ModelTier.LARGE,
-            healthy=True,
-            queue_depth=0,
-            gpu_utilization_pct=20.0,
-            vram_utilization_pct=40.0,
-            p95_latency_ms=900.0,
-        ),
-    }
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Initialize and cleanly tear down shared Redis connection pool."""
+    app_settings = get_settings()
+    redis_client = Redis.from_url(app_settings.redis_url)
+    application.state.redis_client = redis_client
+    application.state.redis_store = RedisStore(
+        client=redis_client,
+        state_ttl_seconds=app_settings.redis_state_ttl_seconds,
+        result_ttl_seconds=app_settings.redis_result_ttl_seconds,
+        telemetry_ttl_seconds=app_settings.redis_telemetry_ttl_seconds,
+    )
+    try:
+        yield
+    finally:
+        await redis_client.aclose()
+
+
+app = FastAPI(
+    title="Intelligent Multi-Model GPU Inference Platform",
+    version="0.3.0",
+    description="Unified API Gateway for complexity-aware multi-model GPU inference routing.",
+    lifespan=lifespan,
+)
+
+
+def get_redis_store(request: Request) -> RedisStore:
+    """Return the application's shared RedisStore instance."""
+    store: RedisStore | None = getattr(request.app.state, "redis_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis store is not initialized.",
+        )
+    return store
 
 
 async def dispatch_to_model_tier(
@@ -68,7 +74,7 @@ async def dispatch_to_model_tier(
     decision: RoutingDecision,
     payload: InferenceRequest,
 ) -> str:
-    """Dispatch request to selected tier (replaced by Redis queue + vLLM in Phases 6 & 8)."""
+    """Dispatch request to selected tier (replaced by real/mock vLLM HTTP calls in Phase 8)."""
     await asyncio.sleep(0.01)
     return (
         f"[{decision.model_name} | {request_id}] "
@@ -80,8 +86,9 @@ async def execute_inference_pipeline(
     request_id: str,
     payload: InferenceRequest,
     app_settings: Settings,
+    redis_store: RedisStore,
 ) -> tuple[str, RoutingMetadata]:
-    """Classify prompt, score eligible tiers, and dispatch with bounded fallback."""
+    """Classify prompt, read live Redis telemetry, route, track state, and dispatch."""
     start = time.perf_counter()
 
     classifier = RequestClassifier(
@@ -91,7 +98,7 @@ async def execute_inference_pipeline(
         timeout_seconds=app_settings.classifier_timeout_seconds,
     )
     classification = await classifier.classify(request_id=request_id, prompt=payload.prompt)
-    telemetry_map = get_tier_telemetry()
+    telemetry_map = await redis_store.get_all_tier_telemetry()
 
     visited_tiers: set[ModelTier] = set()
     max_attempts = 2
@@ -106,6 +113,21 @@ async def execute_inference_pipeline(
             max_tokens=payload.max_tokens,
             preference=payload.routing_preference,
             visited_tiers=visited_tiers,
+        )
+
+        await redis_store.enqueue_request(
+            request_id=request_id,
+            tier=decision.selected_tier,
+            payload={
+                "max_tokens": payload.max_tokens,
+                "temperature": payload.temperature,
+            },
+        )
+        await redis_store.dequeue_request(decision.selected_tier)
+        await redis_store.set_request_state(
+            request_id=request_id,
+            status=RequestStatus.PROCESSING,
+            selected_tier=decision.selected_tier,
         )
 
         try:
@@ -124,11 +146,30 @@ async def execute_inference_pipeline(
                 latency_ms=latency_ms,
                 estimated_cost_usd=decision.estimated_cost_usd,
             )
+            await redis_store.set_request_state(
+                request_id=request_id,
+                status=RequestStatus.COMPLETED,
+                selected_tier=decision.selected_tier,
+                extra={"model_name": decision.model_name},
+            )
+            await redis_store.store_temp_result(
+                request_id=request_id,
+                result_payload={
+                    "output": output,
+                    "metadata": metadata.model_dump(mode="json"),
+                },
+            )
             return output, metadata
         except (RuntimeError, TimeoutError, OSError) as exc:
             last_error = exc
             routing_engine.circuit_breaker.record_failure(decision.selected_tier)
             visited_tiers.add(decision.selected_tier)
+            await redis_store.set_request_state(
+                request_id=request_id,
+                status=RequestStatus.FAILED,
+                selected_tier=decision.selected_tier,
+                extra={"error": str(exc)[:200]},
+            )
             logger.warning(
                 "Model tier dispatch failed; attempting fallback",
                 extra={
@@ -160,13 +201,45 @@ async def health_check(
 @app.get("/ready", response_model=HealthResponse, tags=["Health"])
 async def readiness_check(
     app_settings: Annotated[Settings, Depends(get_settings)],
+    redis_store: Annotated[RedisStore, Depends(get_redis_store)],
 ) -> HealthResponse:
-    """Readiness probe endpoint."""
+    """Readiness probe verifying Redis connectivity."""
+    try:
+        is_alive = await redis_store.ping()
+    except (RedisError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis dependency is unreachable.",
+        ) from exc
+
+    if not is_alive:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis ping returned false.",
+        )
+
     return HealthResponse(
         status="ready",
         service="api-gateway",
         environment=app_settings.app_env,
     )
+
+
+@app.get("/v1/requests/{request_id}", tags=["Inference"])
+async def get_request_status(
+    request_id: str,
+    _api_key: Annotated[str, Depends(verify_api_key_and_rate_limit)],
+    redis_store: Annotated[RedisStore, Depends(get_redis_store)],
+) -> dict[str, Any]:
+    """Return current Redis lifecycle state and temporary cached result for a request."""
+    state = await redis_store.get_request_state(request_id)
+    if state is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Request '{request_id}' not found or expired.",
+        )
+    result = await redis_store.get_temp_result(request_id)
+    return {"state": state, "result": result}
 
 
 @app.post("/v1/infer", response_model=InferenceResponse, tags=["Inference"])
@@ -175,8 +248,9 @@ async def infer(
     response: Response,
     _api_key: Annotated[str, Depends(verify_api_key_and_rate_limit)],
     app_settings: Annotated[Settings, Depends(get_settings)],
+    redis_store: Annotated[RedisStore, Depends(get_redis_store)],
 ) -> InferenceResponse:
-    """Accept an inference request, classify, route, and return the response."""
+    """Accept an inference request, classify, route via live Redis telemetry, and respond."""
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     logger.info(
         "Inference request accepted",
@@ -196,6 +270,7 @@ async def infer(
                 request_id=request_id,
                 payload=payload,
                 app_settings=app_settings,
+                redis_store=redis_store,
             ),
             timeout=app_settings.request_timeout_seconds,
         )

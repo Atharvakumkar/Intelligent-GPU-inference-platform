@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     classifier_model_name: str = "Qwen2.5-1.5B-Instruct"
     classifier_timeout_seconds: float = 2.0
 
+    # Redis settings
+    redis_url: str = "redis://localhost:6379/0"
+    redis_state_ttl_seconds: int = 3600
+    redis_result_ttl_seconds: int = 300
+    redis_telemetry_ttl_seconds: int = 60
+
     @property
     def api_key_set(self) -> set[str]:
         """Parse comma-separated API keys into a clean lookup set."""
