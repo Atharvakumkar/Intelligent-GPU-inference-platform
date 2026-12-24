@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     rate_limit_requests_per_minute: int = 60
     request_timeout_seconds: float = 30.0
 
+    # Request Classifier settings
+    classifier_mode: str = "heuristic"  # "heuristic" or "llm"
+    classifier_endpoint_url: str = "http://localhost:8004/v1/chat/completions"
+    classifier_model_name: str = "Qwen2.5-1.5B-Instruct"
+    classifier_timeout_seconds: float = 2.0
+
     @property
     def api_key_set(self) -> set[str]:
         """Parse comma-separated API keys into a clean lookup set."""
