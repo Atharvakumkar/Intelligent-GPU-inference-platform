@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     redis_result_ttl_seconds: int = 300
     redis_telemetry_ttl_seconds: int = 60
 
+    # PostgreSQL settings
+    postgres_url: str = (
+        "postgresql+asyncpg://inference_user:inference_pass@localhost:5432/inference_db"
+    )
+    postgres_pool_size: int = 5
+
     @property
     def api_key_set(self) -> set[str]:
         """Parse comma-separated API keys into a clean lookup set."""

@@ -8,6 +8,7 @@ from services.api_gateway import main as gateway_main
 from services.api_gateway.security import rate_limiter
 from services.routing_engine.models import TierTelemetry
 from shared.config import Settings, get_settings
+from shared.postgres_store import PostgresStore
 from shared.redis_store import RedisStore
 from shared.schemas import ModelTier
 
@@ -16,7 +17,7 @@ def _test_settings() -> Settings:
     return Settings(
         app_env="test",
         api_keys="valid-test-key",
-        rate_limit_requests_per_minute=5,
+        rate_limit_requests_per_minute=10,
         request_timeout_seconds=5.0,
         classifier_mode="heuristic",
     )
@@ -31,12 +32,26 @@ async def test_redis_store() -> AsyncIterator[RedisStore]:
 
 
 @pytest.fixture
-async def api_client(test_redis_store: RedisStore) -> AsyncIterator[httpx.AsyncClient]:
+async def test_postgres_store() -> AsyncIterator[PostgresStore]:
+    store = PostgresStore(database_url="sqlite+aiosqlite:///:memory:")
+    await store.init_schema()
+    yield store
+    await store.close()
+
+
+@pytest.fixture
+async def api_client(
+    test_redis_store: RedisStore,
+    test_postgres_store: PostgresStore,
+) -> AsyncIterator[httpx.AsyncClient]:
     rate_limiter.reset()
     gateway_main.routing_engine.circuit_breaker.reset()
     gateway_main.app.dependency_overrides[get_settings] = _test_settings
     gateway_main.app.dependency_overrides[gateway_main.get_redis_store] = (
         lambda: test_redis_store
+    )
+    gateway_main.app.dependency_overrides[gateway_main.get_postgres_store] = (
+        lambda: test_postgres_store
     )
 
     transport = httpx.ASGITransport(app=gateway_main.app)
@@ -84,7 +99,7 @@ async def test_infer_rejects_invalid_api_key(api_client: httpx.AsyncClient) -> N
         ),
     ],
 )
-async def test_infer_routes_and_persists_state_in_redis(
+async def test_infer_routes_and_persists_state_and_audit(
     api_client: httpx.AsyncClient,
     prompt: str,
     expected_tier: str,
@@ -111,6 +126,39 @@ async def test_infer_routes_and_persists_state_in_redis(
     assert status_body["state"]["status"] == "COMPLETED"
     assert status_body["state"]["selected_tier"] == expected_tier
     assert status_body["result"]["output"] == body["output"]
+
+    audit_resp = await api_client.get(f"/v1/audit/{request_id}", headers=headers)
+    assert audit_resp.status_code == 200
+    audit_body = audit_resp.json()
+    assert audit_body["request_id"] == request_id
+    assert audit_body["selected_tier"] == expected_tier
+    assert audit_body["model_name"] == expected_model
+    assert audit_body["status"] == "COMPLETED"
+    assert "prompt" not in audit_body
+
+
+async def test_analytics_summary_reflects_inferred_requests(
+    api_client: httpx.AsyncClient,
+) -> None:
+    headers = {"Authorization": "Bearer valid-test-key"}
+    await api_client.post(
+        "/v1/infer",
+        headers=headers,
+        json={"prompt": "What is DNS?", "max_tokens": 64},
+    )
+    await api_client.post(
+        "/v1/infer",
+        headers=headers,
+        json={"prompt": "Explain how Kubernetes KEDA works.", "max_tokens": 128},
+    )
+
+    summary_resp = await api_client.get("/v1/analytics/summary", headers=headers)
+    assert summary_resp.status_code == 200
+    summary = summary_resp.json()
+    assert summary["total_requests"] == 2
+    assert summary["by_tier"]["small"]["requests"] == 1
+    assert summary["by_tier"]["medium"]["requests"] == 1
+    assert summary["total_estimated_cost_usd"] > 0.0
 
 
 async def test_infer_respects_live_redis_telemetry_overload(
@@ -141,6 +189,7 @@ async def test_infer_respects_live_redis_telemetry_overload(
 async def test_infer_returns_503_when_all_tiers_unhealthy_in_redis(
     api_client: httpx.AsyncClient,
     test_redis_store: RedisStore,
+    test_postgres_store: PostgresStore,
 ) -> None:
     for tier in (ModelTier.SMALL, ModelTier.MEDIUM, ModelTier.LARGE):
         await test_redis_store.update_tier_telemetry(
@@ -154,15 +203,19 @@ async def test_infer_returns_503_when_all_tiers_unhealthy_in_redis(
     )
     assert resp.status_code == 503
 
+    summary = await test_postgres_store.get_analytics_summary()
+    assert summary["total_requests"] == 1
 
-async def test_get_request_status_returns_404_for_unknown_id(
+
+async def test_lookup_endpoints_return_404_for_unknown_id(
     api_client: httpx.AsyncClient,
 ) -> None:
-    resp = await api_client.get(
-        "/v1/requests/req_doesnotexist",
-        headers={"Authorization": "Bearer valid-test-key"},
-    )
-    assert resp.status_code == 404
+    headers = {"Authorization": "Bearer valid-test-key"}
+    req_resp = await api_client.get("/v1/requests/req_doesnotexist", headers=headers)
+    assert req_resp.status_code == 404
+
+    audit_resp = await api_client.get("/v1/audit/req_doesnotexist", headers=headers)
+    assert audit_resp.status_code == 404
 
 
 async def test_infer_rejects_invalid_payload(api_client: httpx.AsyncClient) -> None:
@@ -178,10 +231,10 @@ async def test_infer_enforces_rate_limit(api_client: httpx.AsyncClient) -> None:
     headers = {"Authorization": "Bearer valid-test-key"}
     payload = {"prompt": "Ping"}
 
-    for _ in range(5):
+    for _ in range(10):
         resp = await api_client.post("/v1/infer", headers=headers, json=payload)
         assert resp.status_code == 200
 
-    sixth = await api_client.post("/v1/infer", headers=headers, json=payload)
-    assert sixth.status_code == 429
-    assert "Retry-After" in sixth.headers
+    eleventh = await api_client.post("/v1/infer", headers=headers, json=payload)
+    assert eleventh.status_code == 429
+    assert "Retry-After" in eleventh.headers

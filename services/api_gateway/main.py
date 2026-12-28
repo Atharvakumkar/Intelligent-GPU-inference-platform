@@ -9,6 +9,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from services.api_gateway.security import verify_api_key_and_rate_limit
 from services.classifier.classifier import RequestClassifier
@@ -16,6 +17,7 @@ from services.routing_engine.engine import IntelligentRoutingEngine, NoAvailable
 from services.routing_engine.models import RoutingDecision
 from shared.config import Settings, get_settings
 from shared.logging import configure_logging
+from shared.postgres_store import PostgresStore
 from shared.redis_store import RedisStore, RequestStatus
 from shared.schemas import (
     HealthResponse,
@@ -34,9 +36,15 @@ routing_engine = IntelligentRoutingEngine()
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Initialize and cleanly tear down shared Redis connection pool."""
+    """Initialize and cleanly tear down shared Redis and PostgreSQL pools."""
     app_settings = get_settings()
     redis_client = Redis.from_url(app_settings.redis_url)
+    postgres_store = PostgresStore(
+        database_url=app_settings.postgres_url,
+        pool_size=app_settings.postgres_pool_size,
+    )
+    await postgres_store.init_schema()
+
     application.state.redis_client = redis_client
     application.state.redis_store = RedisStore(
         client=redis_client,
@@ -44,15 +52,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         result_ttl_seconds=app_settings.redis_result_ttl_seconds,
         telemetry_ttl_seconds=app_settings.redis_telemetry_ttl_seconds,
     )
+    application.state.postgres_store = postgres_store
     try:
         yield
     finally:
         await redis_client.aclose()
+        await postgres_store.close()
 
 
 app = FastAPI(
     title="Intelligent Multi-Model GPU Inference Platform",
-    version="0.3.0",
+    version="0.4.0",
     description="Unified API Gateway for complexity-aware multi-model GPU inference routing.",
     lifespan=lifespan,
 )
@@ -65,6 +75,17 @@ def get_redis_store(request: Request) -> RedisStore:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Redis store is not initialized.",
+        )
+    return store
+
+
+def get_postgres_store(request: Request) -> PostgresStore:
+    """Return the application's shared PostgresStore instance."""
+    store: PostgresStore | None = getattr(request.app.state, "postgres_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL store is not initialized.",
         )
     return store
 
@@ -82,13 +103,58 @@ async def dispatch_to_model_tier(
     )
 
 
+async def _safe_audit_log(
+    postgres_store: PostgresStore,
+    *,
+    request_id: str,
+    complexity: str,
+    selected_tier: str,
+    model_name: str,
+    routing_preference: str,
+    fallback_used: bool,
+    status_value: str,
+    prompt_length: int,
+    max_tokens: int,
+    latency_ms: float,
+    estimated_cost_usd: float,
+    routing_score: float = 0.0,
+    error_message: str | None = None,
+) -> None:
+    """Persist an audit record to PostgreSQL without failing the caller on transient DB errors."""
+    try:
+        await postgres_store.log_request(
+            request_id=request_id,
+            complexity=complexity,
+            selected_tier=selected_tier,
+            model_name=model_name,
+            routing_preference=routing_preference,
+            fallback_used=fallback_used,
+            status=status_value,
+            prompt_length=prompt_length,
+            max_tokens=max_tokens,
+            latency_ms=latency_ms,
+            estimated_cost_usd=estimated_cost_usd,
+            routing_score=routing_score,
+            error_message=error_message,
+        )
+    except (SQLAlchemyError, OSError) as exc:
+        logger.error(
+            "Failed to write PostgreSQL audit log",
+            extra={
+                "request_id": request_id,
+                "context": {"error": str(exc)},
+            },
+        )
+
+
 async def execute_inference_pipeline(
     request_id: str,
     payload: InferenceRequest,
     app_settings: Settings,
     redis_store: RedisStore,
+    postgres_store: PostgresStore,
 ) -> tuple[str, RoutingMetadata]:
-    """Classify prompt, read live Redis telemetry, route, track state, and dispatch."""
+    """Classify prompt, route via live Redis telemetry, dispatch, and audit in PostgreSQL."""
     start = time.perf_counter()
 
     classifier = RequestClassifier(
@@ -103,18 +169,39 @@ async def execute_inference_pipeline(
     visited_tiers: set[ModelTier] = set()
     max_attempts = 2
     last_error: Exception | None = None
+    last_decision: RoutingDecision | None = None
 
     for _attempt in range(max_attempts):
-        decision = routing_engine.select_model(
-            request_id=request_id,
-            classification=classification,
-            telemetry_map=telemetry_map,
-            prompt=payload.prompt,
-            max_tokens=payload.max_tokens,
-            preference=payload.routing_preference,
-            visited_tiers=visited_tiers,
-        )
+        try:
+            decision = routing_engine.select_model(
+                request_id=request_id,
+                classification=classification,
+                telemetry_map=telemetry_map,
+                prompt=payload.prompt,
+                max_tokens=payload.max_tokens,
+                preference=payload.routing_preference,
+                visited_tiers=visited_tiers,
+            )
+        except NoAvailableModelError as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000, 2)
+            await _safe_audit_log(
+                postgres_store,
+                request_id=request_id,
+                complexity=classification.complexity.value,
+                selected_tier="none",
+                model_name="none",
+                routing_preference=payload.routing_preference.value,
+                fallback_used=bool(visited_tiers),
+                status_value=RequestStatus.FAILED.value,
+                prompt_length=len(payload.prompt),
+                max_tokens=payload.max_tokens,
+                latency_ms=latency_ms,
+                estimated_cost_usd=0.0,
+                error_message=str(exc)[:500],
+            )
+            raise
 
+        last_decision = decision
         await redis_store.enqueue_request(
             request_id=request_id,
             tier=decision.selected_tier,
@@ -159,6 +246,21 @@ async def execute_inference_pipeline(
                     "metadata": metadata.model_dump(mode="json"),
                 },
             )
+            await _safe_audit_log(
+                postgres_store,
+                request_id=request_id,
+                complexity=decision.complexity.value,
+                selected_tier=decision.selected_tier.value,
+                model_name=decision.model_name,
+                routing_preference=payload.routing_preference.value,
+                fallback_used=decision.fallback_used,
+                status_value=RequestStatus.COMPLETED.value,
+                prompt_length=len(payload.prompt),
+                max_tokens=payload.max_tokens,
+                latency_ms=latency_ms,
+                estimated_cost_usd=decision.estimated_cost_usd,
+                routing_score=decision.score,
+            )
             return output, metadata
         except (RuntimeError, TimeoutError, OSError) as exc:
             last_error = exc
@@ -181,6 +283,22 @@ async def execute_inference_pipeline(
                 },
             )
 
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    await _safe_audit_log(
+        postgres_store,
+        request_id=request_id,
+        complexity=classification.complexity.value,
+        selected_tier=last_decision.selected_tier.value if last_decision else "none",
+        model_name=last_decision.model_name if last_decision else "none",
+        routing_preference=payload.routing_preference.value,
+        fallback_used=True,
+        status_value=RequestStatus.FAILED.value,
+        prompt_length=len(payload.prompt),
+        max_tokens=payload.max_tokens,
+        latency_ms=latency_ms,
+        estimated_cost_usd=0.0,
+        error_message=str(last_error)[:500] if last_error else "Unknown dispatch error",
+    )
     raise NoAvailableModelError(
         f"Inference failed after {max_attempts} attempts: {last_error}"
     )
@@ -202,20 +320,35 @@ async def health_check(
 async def readiness_check(
     app_settings: Annotated[Settings, Depends(get_settings)],
     redis_store: Annotated[RedisStore, Depends(get_redis_store)],
+    postgres_store: Annotated[PostgresStore, Depends(get_postgres_store)],
 ) -> HealthResponse:
-    """Readiness probe verifying Redis connectivity."""
+    """Readiness probe verifying both Redis and PostgreSQL connectivity."""
     try:
-        is_alive = await redis_store.ping()
+        redis_ok = await redis_store.ping()
     except (RedisError, OSError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Redis dependency is unreachable.",
         ) from exc
 
-    if not is_alive:
+    if not redis_ok:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Redis ping returned false.",
+        )
+
+    try:
+        postgres_ok = await postgres_store.ping()
+    except (SQLAlchemyError, OSError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL dependency is unreachable.",
+        ) from exc
+
+    if not postgres_ok:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PostgreSQL ping returned false.",
         )
 
     return HealthResponse(
@@ -242,6 +375,31 @@ async def get_request_status(
     return {"state": state, "result": result}
 
 
+@app.get("/v1/audit/{request_id}", tags=["Analytics"])
+async def get_audit_record(
+    request_id: str,
+    _api_key: Annotated[str, Depends(verify_api_key_and_rate_limit)],
+    postgres_store: Annotated[PostgresStore, Depends(get_postgres_store)],
+) -> dict[str, Any]:
+    """Return the durable PostgreSQL audit log record for a specific request_id."""
+    record = await postgres_store.get_request_log(request_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Audit record for '{request_id}' not found.",
+        )
+    return record
+
+
+@app.get("/v1/analytics/summary", tags=["Analytics"])
+async def get_analytics_summary(
+    _api_key: Annotated[str, Depends(verify_api_key_and_rate_limit)],
+    postgres_store: Annotated[PostgresStore, Depends(get_postgres_store)],
+) -> dict[str, Any]:
+    """Return aggregate request counts, fallback rate, latency, and cost by tier."""
+    return await postgres_store.get_analytics_summary()
+
+
 @app.post("/v1/infer", response_model=InferenceResponse, tags=["Inference"])
 async def infer(
     payload: InferenceRequest,
@@ -249,8 +407,9 @@ async def infer(
     _api_key: Annotated[str, Depends(verify_api_key_and_rate_limit)],
     app_settings: Annotated[Settings, Depends(get_settings)],
     redis_store: Annotated[RedisStore, Depends(get_redis_store)],
+    postgres_store: Annotated[PostgresStore, Depends(get_postgres_store)],
 ) -> InferenceResponse:
-    """Accept an inference request, classify, route via live Redis telemetry, and respond."""
+    """Accept an inference request, classify, route via Redis telemetry, and audit in Postgres."""
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     logger.info(
         "Inference request accepted",
@@ -271,6 +430,7 @@ async def infer(
                 payload=payload,
                 app_settings=app_settings,
                 redis_store=redis_store,
+                postgres_store=postgres_store,
             ),
             timeout=app_settings.request_timeout_seconds,
         )
