@@ -40,6 +40,13 @@ class Settings(BaseSettings):
     )
     postgres_pool_size: int = 5
 
+    # Model Serving (vLLM OpenAI-compatible endpoints)
+    vllm_small_url: str = "http://localhost:8001"
+    vllm_medium_url: str = "http://localhost:8002"
+    vllm_large_url: str = "http://localhost:8003"
+    vllm_timeout_seconds: float = 20.0
+    vllm_api_key: str = ""
+
     @property
     def api_key_set(self) -> set[str]:
         """Parse comma-separated API keys into a clean lookup set."""

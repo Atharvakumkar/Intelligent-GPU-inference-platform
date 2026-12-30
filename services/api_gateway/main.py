@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
@@ -13,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from services.api_gateway.security import verify_api_key_and_rate_limit
 from services.classifier.classifier import RequestClassifier
+from services.model_serving.vllm_client import VLLMClient
 from services.routing_engine.engine import IntelligentRoutingEngine, NoAvailableModelError
 from services.routing_engine.models import RoutingDecision
 from shared.config import Settings, get_settings
@@ -36,7 +38,7 @@ routing_engine = IntelligentRoutingEngine()
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Initialize and cleanly tear down shared Redis and PostgreSQL pools."""
+    """Initialize and cleanly tear down Redis, PostgreSQL, and vLLM HTTP pools."""
     app_settings = get_settings()
     redis_client = Redis.from_url(app_settings.redis_url)
     postgres_store = PostgresStore(
@@ -44,6 +46,13 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         pool_size=app_settings.postgres_pool_size,
     )
     await postgres_store.init_schema()
+
+    vllm_http_client = httpx.AsyncClient(timeout=app_settings.vllm_timeout_seconds)
+    vllm_client = VLLMClient(
+        timeout_seconds=app_settings.vllm_timeout_seconds,
+        api_key=app_settings.vllm_api_key,
+        http_client=vllm_http_client,
+    )
 
     application.state.redis_client = redis_client
     application.state.redis_store = RedisStore(
@@ -53,16 +62,19 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         telemetry_ttl_seconds=app_settings.redis_telemetry_ttl_seconds,
     )
     application.state.postgres_store = postgres_store
+    application.state.vllm_http_client = vllm_http_client
+    application.state.vllm_client = vllm_client
     try:
         yield
     finally:
+        await vllm_http_client.aclose()
         await redis_client.aclose()
         await postgres_store.close()
 
 
 app = FastAPI(
     title="Intelligent Multi-Model GPU Inference Platform",
-    version="0.4.0",
+    version="0.5.0",
     description="Unified API Gateway for complexity-aware multi-model GPU inference routing.",
     lifespan=lifespan,
 )
@@ -90,16 +102,42 @@ def get_postgres_store(request: Request) -> PostgresStore:
     return store
 
 
+def get_vllm_client(request: Request) -> VLLMClient:
+    """Return the application's shared VLLMClient instance."""
+    client: VLLMClient | None = getattr(request.app.state, "vllm_client", None)
+    if client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="vLLM client is not initialized.",
+        )
+    return client
+
+
+def resolve_tier_endpoint(tier: ModelTier, app_settings: Settings) -> str:
+    """Map a model tier to its configured vLLM endpoint URL."""
+    endpoints = {
+        ModelTier.SMALL: app_settings.vllm_small_url,
+        ModelTier.MEDIUM: app_settings.vllm_medium_url,
+        ModelTier.LARGE: app_settings.vllm_large_url,
+    }
+    return endpoints[tier]
+
+
 async def dispatch_to_model_tier(
     request_id: str,
     decision: RoutingDecision,
     payload: InferenceRequest,
+    endpoint_url: str,
+    vllm_client: VLLMClient,
 ) -> str:
-    """Dispatch request to selected tier (replaced by real/mock vLLM HTTP calls in Phase 8)."""
-    await asyncio.sleep(0.01)
-    return (
-        f"[{decision.model_name} | {request_id}] "
-        f"Processed {decision.complexity.value} prompt ({len(payload.prompt)} chars)."
+    """Dispatch inference request to the selected tier's OpenAI-compatible vLLM endpoint."""
+    return await vllm_client.generate(
+        request_id=request_id,
+        endpoint_url=endpoint_url,
+        model_name=decision.model_name,
+        prompt=payload.prompt,
+        max_tokens=payload.max_tokens,
+        temperature=payload.temperature,
     )
 
 
@@ -153,8 +191,9 @@ async def execute_inference_pipeline(
     app_settings: Settings,
     redis_store: RedisStore,
     postgres_store: PostgresStore,
+    vllm_client: VLLMClient,
 ) -> tuple[str, RoutingMetadata]:
-    """Classify prompt, route via live Redis telemetry, dispatch, and audit in PostgreSQL."""
+    """Classify prompt, route via live Redis telemetry, dispatch to vLLM, and audit in Postgres."""
     start = time.perf_counter()
 
     classifier = RequestClassifier(
@@ -202,6 +241,8 @@ async def execute_inference_pipeline(
             raise
 
         last_decision = decision
+        endpoint_url = resolve_tier_endpoint(decision.selected_tier, app_settings)
+
         await redis_store.enqueue_request(
             request_id=request_id,
             tier=decision.selected_tier,
@@ -222,6 +263,8 @@ async def execute_inference_pipeline(
                 request_id=request_id,
                 decision=decision,
                 payload=payload,
+                endpoint_url=endpoint_url,
+                vllm_client=vllm_client,
             )
             routing_engine.circuit_breaker.record_success(decision.selected_tier)
             latency_ms = round((time.perf_counter() - start) * 1000, 2)
@@ -278,6 +321,7 @@ async def execute_inference_pipeline(
                     "request_id": request_id,
                     "context": {
                         "failed_tier": decision.selected_tier.value,
+                        "endpoint_url": endpoint_url,
                         "error": str(exc),
                     },
                 },
@@ -408,8 +452,9 @@ async def infer(
     app_settings: Annotated[Settings, Depends(get_settings)],
     redis_store: Annotated[RedisStore, Depends(get_redis_store)],
     postgres_store: Annotated[PostgresStore, Depends(get_postgres_store)],
+    vllm_client: Annotated[VLLMClient, Depends(get_vllm_client)],
 ) -> InferenceResponse:
-    """Accept an inference request, classify, route via Redis telemetry, and audit in Postgres."""
+    """Accept an inference request, classify, route to vLLM, and audit in Postgres."""
     request_id = f"req_{uuid.uuid4().hex[:12]}"
     logger.info(
         "Inference request accepted",
@@ -431,6 +476,7 @@ async def infer(
                 app_settings=app_settings,
                 redis_store=redis_store,
                 postgres_store=postgres_store,
+                vllm_client=vllm_client,
             ),
             timeout=app_settings.request_timeout_seconds,
         )
